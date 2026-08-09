@@ -259,6 +259,18 @@ class JohnnyTTS:
         threading.Thread(target=self._rvc_worker, daemon=True).start()
         threading.Thread(target=self._play_worker, daemon=True).start()
 
+        # One long-lived ffplay process fed a continuous raw PCM stream,
+        # instead of spawning a fresh ffplay (and thus a fresh audio device
+        # connection) per sentence. Every audio device has some non-zero
+        # warm-up latency before it's actually emitting sound, and whatever
+        # gets fed in during that window is lost — reopening the device once
+        # per sentence meant every sentence ate that cost. Opening it once
+        # and never closing it until shutdown means only the very first
+        # sound of the session could be clipped, and warmup() below covers
+        # even that by warming the device up with silence in advance.
+        self._player_proc = None
+        self._player_lock = threading.Lock()
+
     def _piper_worker(self):
         while True:
             seq, text, pitch = self._piper_queue.get()
@@ -282,10 +294,65 @@ class JohnnyTTS:
             self._play(audio_bytes)
             self._play_queue.task_done()
 
+    def _ensure_player(self, framerate: int, channels: int, sampwidth: int) -> None:
+        if self._player_proc is not None:
+            return
+        with self._player_lock:
+            if self._player_proc is not None:
+                return
+            if channels != 1:
+                # This build's ffplay rejects -ac/-channels outright ("Option
+                # not found") regardless of position, so channel count can't
+                # be forced via the CLI — relying on the raw PCM demuxer's
+                # default (mono), which is also all this pipeline ever
+                # produces. Warn loudly if that ever stops being true.
+                logger.warning(
+                    "Audio has %d channels but the player can only assume mono "
+                    "(this ffplay build's -ac flag is broken) — playback may be wrong",
+                    channels,
+                )
+            sample_fmt = {1: "u8", 2: "s16le", 4: "s32le"}[sampwidth]
+            cmd = [
+                "ffplay", "-nodisp", "-autoexit", "-hide_banner", "-loglevel", "error",
+                "-f", sample_fmt, "-ar", str(framerate), "-i", "pipe:0",
+            ]
+            self._player_proc = subprocess.Popen(
+                cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+            )
+
+    def close_player(self) -> None:
+        """Closes the player's stdin and waits for it to actually finish
+        draining/playing everything already written — use this when there's
+        truly nothing more coming (CLI one-shot mode), since closing stdin
+        is what lets -autoexit end the process once playback catches up."""
+        if self._player_proc is None:
+            return
+        try:
+            self._player_proc.stdin.close()
+        except OSError:
+            pass
+        self._player_proc.wait()
+        self._player_proc = None
+
+    def stop_player(self) -> None:
+        """Immediately terminates the player — for server shutdown, where we
+        don't want Ctrl+C to hang waiting for queued speech to finish."""
+        if self._player_proc is None:
+            return
+        self._player_proc.terminate()
+        try:
+            self._player_proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            self._player_proc.kill()
+        self._player_proc = None
+
     def wait_idle(self) -> None:
         """Blocks until every sentence enqueued so far has been generated,
-        converted, and played. Only needed for the CLI one-shot mode — the
-        HTTP server returns 202 immediately and never waits on this."""
+        converted, and written to the player. Only needed for the CLI
+        one-shot mode — the HTTP server returns 202 immediately and never
+        waits on this. Note this doesn't guarantee audio has *finished
+        playing* (writes to the player return almost immediately) — call
+        close_player() afterward for that."""
         self._piper_queue.join()
         self._rvc_queue.join()
         self._play_queue.join()
@@ -382,10 +449,26 @@ class JohnnyTTS:
         the audio) so the RMVPE/Faiss caches and onnxruntime's first-call
         overhead (thread pool init, kernel warmup) are already paid for
         before the first real request arrives. Only call this in server
-        mode — in one-shot CLI mode it would just add dead time."""
+        mode — in one-shot CLI mode it would just add dead time.
+
+        Also opens the persistent audio player early and feeds it a burst
+        of silence (matching the real pipeline's output format) instead of
+        the actual "Warmup." speech — this pays the device's warm-up
+        latency cost up front, inaudibly, so the first real sentence plays
+        cleanly from its very first sample instead of eating that cost
+        itself."""
         stage_start = time.monotonic()
         piper_wav_bytes, _ = self._generate_piper("Warmup.")
-        self._convert(piper_wav_bytes, "Warmup.")
+        audio_bytes, *_ = self._convert(piper_wav_bytes, "Warmup.")
+
+        with wave.open(io.BytesIO(audio_bytes), "rb") as wf:
+            framerate, channels, sampwidth = wf.getframerate(), wf.getnchannels(), wf.getsampwidth()
+        self._ensure_player(framerate, channels, sampwidth)
+        silence_ms = 300
+        silence_frames = bytes(int(framerate * channels * sampwidth * silence_ms / 1000))
+        self._player_proc.stdin.write(silence_frames)
+        self._player_proc.stdin.flush()
+
         logger.info("Warmup complete: %.0fms", (time.monotonic() - stage_start) * 1000)
 
     @staticmethod
@@ -404,13 +487,16 @@ class JohnnyTTS:
         #     stage1_ms, stage2_ms, stage3_ms, stage4_ms
         # )
 
-    @staticmethod
-    def _play(audio_bytes: bytes) -> None:
-        ffplay_cmd = ["ffplay", "-nodisp", "-autoexit", "-hide_banner", "-loglevel", "error", "-i", "-"]
-        subprocess.run(
-            ffplay_cmd, input=audio_bytes,
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True
-        )
+    def _play(self, audio_bytes: bytes) -> None:
+        with wave.open(io.BytesIO(audio_bytes), "rb") as wf:
+            framerate, channels, sampwidth = wf.getframerate(), wf.getnchannels(), wf.getsampwidth()
+            frames = wf.readframes(wf.getnframes())
+        self._ensure_player(framerate, channels, sampwidth)
+        try:
+            self._player_proc.stdin.write(frames)
+            self._player_proc.stdin.flush()
+        except (BrokenPipeError, OSError):
+            logger.exception("Playback pipe broke — player process may have died")
 
     def speak_and_play(self, text: str, pitch: int = None) -> None:
         self._play(self._process(text, pitch))
@@ -509,6 +595,7 @@ def serve(port: int = 8765) -> None:
         pass
     logger.info("Stopping Text-to-Speech...")
     server.server_close()
+    tts.stop_player()
 
 
 if __name__ == "__main__":
@@ -530,3 +617,4 @@ if __name__ == "__main__":
         tts = JohnnyTTS()
         tts.speak_all(texts)
         tts.wait_idle()
+        tts.close_player()
