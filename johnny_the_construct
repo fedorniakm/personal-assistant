@@ -1,0 +1,352 @@
+#!/usr/bin/env python3
+# Starts TTS, then STT, then Johnny's LLM brain (Hermes-4-14B via llama.cpp) —
+# STT's transcripts go to the LLM by default, whose replies get streamed back
+# to TTS sentence-by-sentence. Ctrl+C stops this script and everything it started.
+#
+# Usage:
+#   ./johnny_the_construct                                    # full stack: TTS -> STT -> LLM
+#   ./johnny_the_construct --use-bridge                        # TTS -> STT -> echo bridge (skips loading the LLM, quick testing)
+#   ./johnny_the_construct --stt-webhook http://host:port/     # point STT at your own webhook instead
+
+import argparse
+import logging
+import os
+import re
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+TTS_DIR = os.path.join(BASE_DIR, "tts")
+STT_DIR = os.path.join(BASE_DIR, "stt")
+LLM_DIR = os.path.join(BASE_DIR, "llm")
+LOG_PATH = os.path.join(BASE_DIR, "johnny.log")
+
+# Both this script's own status lines and every child process's raw stdout/
+# stderr (TTS/STT/bridge each print directly, bypassing Python's logging
+# module entirely, since they're separate processes) end up in this one file.
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+    handlers=[logging.StreamHandler(), logging.FileHandler(LOG_PATH)],
+)
+logger = logging.getLogger("johnny_the_construct")
+
+READY_TIMEOUT_S = 60.0
+LLM_READY_TIMEOUT_S = 180.0  # loading a 12GB+ model onto the GPU takes a lot longer than the other services
+_log_lock = threading.Lock()
+_echo_to_terminal = threading.Event()
+_echo_to_terminal.set()  # cleared right before the chat viewer takes over the screen
+
+# Per-service colors for the "[ServiceName]" source tag only — the rest of
+# every line (timestamp, level, message) stays the terminal's default color,
+# and this script's own status lines stay untagged/uncolored too. The log
+# file stays fully plain text (ANSI codes would be noise when reviewing it).
+_COLOR_RESET = "\033[0m"
+_COLORS = {
+    "Text-to-Speech": "\033[35m",  # violet
+    "Speech-to-Text": "\033[32m",  # green
+    "Echo Bridge": "\033[33m",     # yellow
+    "LLM": "\033[34m",             # blue
+}
+_TAGS = {
+    "Text-to-Speech": "Text-To-Johny",
+    "Speech-to-Text": "Speech-To-Text",
+    "Echo Bridge": "Bridge",
+    "LLM": "Johny's Brain",
+}
+_USE_COLOR = sys.stdout.isatty()
+
+# Matches a child's own "TIMESTAMP [LEVEL] message" line (all of TTS/STT's
+# output looks like this) so the tag can be inserted right after "[LEVEL]".
+# Lines that don't match — raw prints or unprefixed continuation lines (the
+# indented "Stage N" breakdown) — just get the tag prepended instead.
+_PREFIXED_LINE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2},\d{3} \[[A-Z]+\]) (.*)$")
+
+
+def _tag_line(name: str, line: str) -> str:
+    """Returns the line with a plain-text "[ServiceName]" source tag
+    inserted — after the timestamp+level if present, otherwise prepended."""
+    tag = f"[{_TAGS.get(name, name)}]"
+    text = line.rstrip("\n")
+    match = _PREFIXED_LINE_RE.match(text)
+    if match:
+        prefix, message = match.groups()
+        return f"{prefix} {tag} {message}\n"
+    return f"{tag} {text}\n"
+
+
+def _tee_output(name, pipe, log_file) -> None:
+    """Echoes a child process's combined stdout/stderr to the terminal
+    (source-tagged, tag colored per-service) and appends the same tagged
+    line, uncolored, to the shared log file."""
+    color = _COLORS.get(name, "")
+    tag = f"[{_TAGS.get(name, name)}]"
+    for raw_line in iter(pipe.readline, b""):
+        tagged = _tag_line(name, raw_line.decode(errors="replace"))
+        if _echo_to_terminal.is_set():
+            if _USE_COLOR and color:
+                sys.stdout.write(tagged.replace(tag, f"{color}{tag}{_COLOR_RESET}", 1))
+            else:
+                sys.stdout.write(tagged)
+            sys.stdout.flush()
+        with _log_lock:
+            log_file.write(tagged)
+            log_file.flush()
+    pipe.close()
+
+
+_YELLOW = "\033[93m"
+_MAGENTA = "\033[35m"
+_CYAN = "\033[36m"
+
+_BANNER_LETTERS = {
+    "J": ["  ██ ", "   █ ", "   █ ", "█  █ ", " ██  "],
+    "O": [" ████ ", "██  ██", "██  ██", "██  ██", " ████ "],
+    "H": ["██  ██", "██  ██", "██████", "██  ██", "██  ██"],
+    "N": ["██   █", "███  █", "██ █ █", "██  ██", "██   █"],
+    "Y": ["██  ██", " ████ ", "  ██  ", "  ██  ", "  ██  "],
+}
+_BANNER_CIGAR = ["   )  )", "  (  ( ", " (____)", "=o-----]", ""]
+
+
+def _print_banner() -> None:
+    """Purely cosmetic — skipped entirely on non-interactive output."""
+    if not _USE_COLOR:
+        return
+    title_rows = [
+        " ".join(_BANNER_LETTERS[letter][row] for letter in "JOHNNY")
+        for row in range(5)
+    ]
+    print()
+    for row, cigar_row in zip(title_rows, _BANNER_CIGAR):
+        print(f"  {_YELLOW}{row}{_COLOR_RESET}    {_MAGENTA}{cigar_row}{_COLOR_RESET}")
+    print()
+    print(f"           {_CYAN}S I L V E R H A N D   //   N I G H T   C I T Y{_COLOR_RESET}")
+    print(f"       {_CYAN}{'═' * 50}{_COLOR_RESET}")
+    print()
+
+
+def _start(name, cmd, cwd, log_file):
+    proc = subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0)
+    reader_thread = threading.Thread(target=_tee_output, args=(name, proc.stdout, log_file), daemon=True)
+    reader_thread.start()
+    return proc, reader_thread
+
+
+def _wait_for_port(port: int, proc: subprocess.Popen, timeout_s: float) -> bool:
+    """Polls for something listening on 127.0.0.1:port. Returns False if the
+    process exits or the timeout is hit before the port opens."""
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            return False
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.5):
+                return True
+        except OSError:
+            time.sleep(0.3)
+    return False
+
+
+def main():
+    _print_banner()
+
+    parser = argparse.ArgumentParser(description="Start TTS, STT, and Johnny's LLM brain together.")
+    parser.add_argument("--tts-port", type=int, default=8765)
+    parser.add_argument("--whisper-port", type=int, default=8766)
+    parser.add_argument("--bridge-port", type=int, default=9000, help="Port for the built-in echo bridge")
+    parser.add_argument("--llm-port", type=int, default=8768, help="Port for Johnny's LLM brain")
+    parser.add_argument("--llama-port", type=int, default=8767, help="Port for the internal llama-server process")
+    parser.add_argument(
+        "--use-bridge", action="store_true",
+        help="Use the echo bridge instead of the LLM — skips loading the model, for quick STT/TTS-only testing"
+    )
+    parser.add_argument(
+        "--stt-webhook", default=None,
+        help="Explicit URL for STT to POST transcripts to, overriding the LLM/bridge default"
+    )
+    args = parser.parse_args()
+
+    default_llm_url = f"http://127.0.0.1:{args.llm_port}/"
+    default_bridge_url = f"http://127.0.0.1:{args.bridge_port}/"
+
+    if args.stt_webhook:
+        webhook_url = args.stt_webhook
+        # Still start the bridge/LLM if the passed URL happens to be one of
+        # their own default addresses — that's obviously someone who wants
+        # that service, not a real external webhook that isn't running.
+        use_bridge = webhook_url.rstrip("/") == default_bridge_url.rstrip("/")
+        use_llm = webhook_url.rstrip("/") == default_llm_url.rstrip("/")
+    elif args.use_bridge:
+        webhook_url = default_bridge_url
+        use_bridge, use_llm = True, False
+    else:
+        webhook_url = default_llm_url
+        use_bridge, use_llm = False, True
+
+    logger.info("Starting Johnny the Construct...")
+    logger.info("Logging to %s", LOG_PATH)
+
+    log_file = open(LOG_PATH, "a", buffering=1)
+    procs = []
+
+    logger.info("Starting Text-to-Speech...")
+    tts_proc, tts_thread = _start(
+        "Text-to-Speech",
+        [os.path.join(TTS_DIR, "venv", "bin", "python"), "johnny_tts_server.py", "--serve", str(args.tts_port)],
+        TTS_DIR, log_file,
+    )
+    procs.append(("Text-to-Speech", tts_proc, tts_thread))
+    if _wait_for_port(args.tts_port, tts_proc, READY_TIMEOUT_S):
+        logger.info("Text-to-Speech: ready (port %d)", args.tts_port)
+    else:
+        logger.error("Text-to-Speech: failed to start")
+
+    logger.info("Starting Speech-to-Text...")
+    stt_proc, stt_thread = _start(
+        "Speech-to-Text",
+        [
+            os.path.join(STT_DIR, "venv", "bin", "python"), "johnny_stt_server.py",
+            "--webhook", webhook_url,
+            "--whisper-port", str(args.whisper_port),
+        ],
+        STT_DIR, log_file,
+    )
+    procs.append(("Speech-to-Text", stt_proc, stt_thread))
+    if _wait_for_port(args.whisper_port, stt_proc, READY_TIMEOUT_S):
+        logger.info("Speech-to-Text: ready (whisper-server on port %d)", args.whisper_port)
+    else:
+        logger.error("Speech-to-Text: failed to start")
+
+    if use_bridge:
+        logger.info("Starting Echo Bridge...")
+        bridge_proc, bridge_thread = _start(
+            "Echo Bridge",
+            [sys.executable, "echo_bridge.py", "--port", str(args.bridge_port), "--tts-port", str(args.tts_port)],
+            BASE_DIR, log_file,
+        )
+        procs.append(("Echo Bridge", bridge_proc, bridge_thread))
+        if _wait_for_port(args.bridge_port, bridge_proc, READY_TIMEOUT_S):
+            logger.info("Echo Bridge: ready (port %d)", args.bridge_port)
+        else:
+            logger.error("Echo Bridge: failed to start")
+
+    if use_llm:
+        logger.info("Starting Johny's Brain (this takes a while — loading a 12GB+ model onto the GPU)...")
+        llm_proc, llm_thread = _start(
+            "LLM",
+            [
+                os.path.join(LLM_DIR, "venv", "bin", "python"), "johnny_llm_server.py",
+                "--port", str(args.llm_port),
+                "--llama-port", str(args.llama_port),
+                "--tts-url", f"http://127.0.0.1:{args.tts_port}/speak",
+            ],
+            LLM_DIR, log_file,
+        )
+        procs.append(("LLM", llm_proc, llm_thread))
+        if _wait_for_port(args.llm_port, llm_proc, LLM_READY_TIMEOUT_S):
+            logger.info("Johny's Brain: ready (port %d)", args.llm_port)
+        else:
+            logger.error("Johny's Brain: failed to start")
+
+    if use_llm:
+        logger.info("Johnny the Construct is ready — talk into the mic. Press Ctrl+C to stop.")
+    elif use_bridge:
+        logger.info("Johnny the Construct is ready — talk into the mic, Johnny will echo you back. Press Ctrl+C to stop.")
+    else:
+        logger.info("Johnny the Construct is ready. Transcripts go to %s. Press Ctrl+C to stop.", webhook_url)
+
+    _shutting_down = threading.Event()
+
+    def shutdown(signum=None, frame=None):
+        if _shutting_down.is_set():
+            return
+        _shutting_down.set()
+        logger.info("Stopping Johnny the Construct...")
+        for name, p, _thread in procs:
+            if p.poll() is None:
+                p.terminate()
+        for name, p, thread in procs:
+            try:
+                p.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                logger.warning("%s didn't stop in time, killing", name)
+                p.kill()
+                p.wait()
+            # Drain any output the process wrote right before exiting (e.g.
+            # its own "Stopping..." line) before we log our own and exit.
+            thread.join(timeout=2)
+        logger.info("Stopped.")
+        sys.exit(0)
+
+    signal.signal(signal.SIGINT, shutdown)
+    signal.signal(signal.SIGTERM, shutdown)
+
+    def crash_monitor():
+        # Signals itself rather than calling shutdown() directly — this runs
+        # as a background thread once the chat viewer takes the main thread,
+        # and sys.exit() from a non-main thread only kills that thread, not
+        # the process. A real signal is always delivered to (and its handler
+        # run on) the main thread regardless of which thread sent it.
+        while True:
+            for name, p, _thread in procs:
+                ret = p.poll()
+                if ret is not None:
+                    logger.error("%s exited unexpectedly (code %d) — stopping everything.", name, ret)
+                    os.kill(os.getpid(), signal.SIGTERM)
+                    return
+            time.sleep(1)
+
+    if use_llm:
+        sys.path.insert(0, BASE_DIR)
+        import johnny_chat_viewer
+        chat_path = johnny_chat_viewer.wait_for_chat_file(johnny_chat_viewer.CHATS_DIR, LLM_READY_TIMEOUT_S)
+    else:
+        chat_path = None
+
+    def _break_curses_loop(signum, frame):
+        # Deliberately NOT calling shutdown() here — that logs to the
+        # terminal, and curses still owns the screen at this point (we're
+        # inside the signal handler, interrupting the curses loop mid-call;
+        # curses.wrapper's cleanup hasn't run yet). Raising KeyboardInterrupt
+        # unwinds cleanly through curses.wrapper's try/finally (restoring the
+        # terminal) before control returns to us, where the real shutdown()
+        # runs against a normal, already-restored terminal.
+        raise KeyboardInterrupt
+
+    if chat_path:
+        # The chat viewer takes over this terminal's screen (curses), so
+        # background log echoing has to stop first — it keeps writing to
+        # johnny.log, just not to the terminal anymore. Crash detection
+        # keeps running underneath in a thread since curses owns the main
+        # thread until the user quits it.
+        threading.Thread(target=crash_monitor, daemon=True).start()
+        logger.info("Handing the terminal over to the chat viewer...")
+        _echo_to_terminal.clear()
+
+        prev_sigint = signal.signal(signal.SIGINT, _break_curses_loop)
+        prev_sigterm = signal.signal(signal.SIGTERM, _break_curses_loop)
+        try:
+            johnny_chat_viewer.run(chat_path)
+        except KeyboardInterrupt:
+            pass
+        except Exception:
+            logger.exception("Chat viewer crashed")
+        finally:
+            signal.signal(signal.SIGINT, prev_sigint)
+            signal.signal(signal.SIGTERM, prev_sigterm)
+            _echo_to_terminal.set()
+
+        shutdown()  # viewer exited (pressed q, crashed, or a signal broke it) — stop everything, terminal is normal again by now
+    else:
+        if use_llm:
+            logger.error("No chat log appeared — starting without the chat viewer")
+        crash_monitor()
+
+
+if __name__ == "__main__":
+    main()

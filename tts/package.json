@@ -1,0 +1,5 @@
+{
+  "dependencies": {
+    "rvc-onnx-web": "^1.0.0"
+  }
+}

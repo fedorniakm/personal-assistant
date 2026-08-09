@@ -1,0 +1,29 @@
+# Python virtual environments (each service has its own)
+venv/
+__pycache__/
+*.pyc
+
+# Node (Piper training/convert scripts under tts/)
+node_modules/
+
+# Model weights and voice assets — large binaries, fetched separately
+llm/models/
+stt/models/
+tts/*.onnx
+tts/*.onnx.json
+tts/JohnnyReeverhands/
+tts/.cache/
+
+# Runtime output / scratch — regenerated on every run
+tts/temp_piper_48k*.wav
+tts/temp_raw_rvc*.wav
+tts/johnny_output.wav
+*.wav
+
+# Logs and conversation transcripts (local runtime data, not source)
+johnny.log
+llm/chats/
+
+# Editor swap/backup files
+*.kate-swp
+*~
