@@ -231,7 +231,9 @@ class JohnnyTTS:
         self.piper_syn_config = SynthesisConfig(
             length_scale=1.3,
             noise_scale=0.66,
-            noise_w_scale=0.7,
+            noise_w_scale=0.85,  # was 0.7 — below Piper's own ~0.8 default, which
+                                  # meant more metronomic/even phoneme timing than
+                                  # normal speech; raised for more natural rhythm
         )
 
         # GPU path caused a HW GPU Hang under HSA_OVERRIDE_GFX_VERSION=11.0.0
@@ -402,10 +404,13 @@ class JohnnyTTS:
         self.tts.voiceover_file(
             input_path=temp_48k,
             output_filename=temp_raw_rvc,
-            pitch=2,    # Uses the function argument (-3)
-            index_rate=0.8,      # Balanced character rasp vs. clean audio
-            protect=0.8,         # Prevent harsh consonant artifacts
-            filter_radius=3,      # Smooth out pitch jumps
+            pitch=2,    # confirmed as the right overall register
+            index_rate=0.8,      # reverted from 0.5 — back to the confirmed-good value
+            protect=0.4,         # was 0.8 — that heavily shielded consonants from
+                                  # conversion while vowels converted fully, creating
+                                  # a seam between under- and over-converted sounds;
+                                  # lower value converts more consistently throughout
+            filter_radius=3,      # reverted from 5 — back to the confirmed-good value
             rms_mix_rate=0.8     # Keep audio volume stable
         )
         stage3_ms = (time.monotonic() - stage_start) * 1000
@@ -419,7 +424,9 @@ class JohnnyTTS:
                 "highpass=f=75,"
                 "equalizer=f=180:width_type=h:w=100:g=2.5,"
                 "equalizer=f=3200:width_type=h:w=1000:g=1.2,"
-                "compand=attacks=0.01:decays=0.1:points=-60/-60|-20/-10|0/-3,"
+                # was -20/-10 — that boosted quiet parts by a full 10dB, flattening
+                # natural loudness variation into a more uniform/monotone level
+                "compand=attacks=0.01:decays=0.1:points=-60/-60|-20/-15|0/-3,"
                 "alimiter=limit=-1.0dB,"
                 f"apad=pad_dur={self.SENTENCE_GAP_SECONDS}"
             ),
