@@ -119,6 +119,8 @@ def _color_pair_for(sender: str) -> int:
         return 1
     if sender == "GENERAL":
         return 3
+    if sender == "Alt":
+        return 5
     return 2  # Johny
 
 
@@ -126,13 +128,14 @@ def _setup_colors():
     curses.start_color()
     curses.use_default_colors()
     if curses.COLORS >= 256:
-        cyan, amber, dim = 51, 208, 244
+        cyan, amber, dim, dark_red = 51, 208, 244, 88
     else:
-        cyan, amber, dim = curses.COLOR_CYAN, curses.COLOR_YELLOW, curses.COLOR_WHITE
+        cyan, amber, dim, dark_red = curses.COLOR_CYAN, curses.COLOR_YELLOW, curses.COLOR_WHITE, curses.COLOR_RED
     curses.init_pair(1, cyan, -1)
     curses.init_pair(2, amber, -1)
     curses.init_pair(3, dim, -1)
     curses.init_pair(4, curses.COLOR_RED, -1)  # header bar
+    curses.init_pair(5, dark_red, -1)  # Alt
 
 
 def _draw(stdscr, tail: ChatTail, chat_path: str):
@@ -173,7 +176,7 @@ def _draw(stdscr, tail: ChatTail, chat_path: str):
     visible = all_lines[-available_height:] if available_height else []
     for i, (line, color) in enumerate(visible):
         row = 1 + i
-        attr = curses.color_pair(color) | (curses.A_DIM if color == 3 else 0)
+        attr = curses.color_pair(color) | (curses.A_DIM if color in (3, 5) else 0)
         try:
             stdscr.addstr(row, 0, line[:width], attr)
         except curses.error:

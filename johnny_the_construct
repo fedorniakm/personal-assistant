@@ -4,9 +4,9 @@
 # to TTS sentence-by-sentence. Ctrl+C stops this script and everything it started.
 #
 # Usage:
-#   ./johnny_the_construct                                    # full stack: TTS -> STT -> LLM
-#   ./johnny_the_construct --use-bridge                        # TTS -> STT -> echo bridge (skips loading the LLM, quick testing)
-#   ./johnny_the_construct --stt-webhook http://host:port/     # point STT at your own webhook instead
+#    ./johnny_the_construct                                # full stack: TTS -> STT -> LLM
+#    ./johnny_the_construct --use-bridge                  # TTS -> STT -> echo bridge (skips loading the LLM, quick testing)
+#    ./johnny_the_construct --stt-webhook http://host:port/     # point STT at your own webhook instead
 
 import argparse
 import logging
@@ -20,6 +20,12 @@ import threading
 import time
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+# Automatically re-execute under the project's virtualenv if available
+VENV_PYTHON = os.path.join(BASE_DIR, "venv", "bin", "python")
+if os.path.exists(VENV_PYTHON) and os.path.abspath(sys.executable) != os.path.abspath(VENV_PYTHON):
+    os.execv(VENV_PYTHON, [VENV_PYTHON] + sys.argv)
+
 TTS_DIR = os.path.join(BASE_DIR, "tts")
 STT_DIR = os.path.join(BASE_DIR, "stt")
 LLM_DIR = os.path.join(BASE_DIR, "llm")
@@ -131,7 +137,14 @@ def _print_banner() -> None:
 
 
 def _start(name, cmd, cwd, log_file):
-    proc = subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0)
+    env = os.environ.copy()
+    # Pass all sub-directories and project root to PYTHONPATH for child processes
+    python_paths = [cwd, BASE_DIR, TTS_DIR, STT_DIR, LLM_DIR]
+    env["PYTHONPATH"] = ":".join(python_paths) + ":" + env.get("PYTHONPATH", "")
+
+    proc = subprocess.Popen(
+        cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0, env=env
+    )
     reader_thread = threading.Thread(target=_tee_output, args=(name, proc.stdout, log_file), daemon=True)
     reader_thread.start()
     return proc, reader_thread
@@ -157,8 +170,13 @@ def main():
 
     parser = argparse.ArgumentParser(description="Start TTS, STT, and Johnny's LLM brain together.")
     parser.add_argument("--tts-port", type=int, default=8765)
+    parser.add_argument(
+        "--tts-backend", choices=["piper", "chatterbox"], default="piper",
+        help="piper: existing Piper+RVC pipeline (CPU, fast). "
+             "chatterbox: Chatterbox TTS 2 native voice cloning on GPU (ROCm), no RVC stage."
+    )
     parser.add_argument("--whisper-port", type=int, default=8766)
-    parser.add_argument("--bridge-port", type=int, default=9000, help="Port for the built-in echo bridge")
+    parser.add_argument("--bridge-port", type=int, default=8769, help="Port for the built-in echo bridge")
     parser.add_argument("--llm-port", type=int, default=8768, help="Port for Johnny's LLM brain")
     parser.add_argument("--llama-port", type=int, default=8767, help="Port for the internal llama-server process")
     parser.add_argument(
@@ -194,12 +212,16 @@ def main():
     log_file = open(LOG_PATH, "a", buffering=1)
     procs = []
 
-    logger.info("Starting Text-to-Speech...")
-    tts_proc, tts_thread = _start(
-        "Text-to-Speech",
-        [os.path.join(TTS_DIR, "venv", "bin", "python"), "johnny_tts_server.py", "--serve", str(args.tts_port)],
-        TTS_DIR, log_file,
-    )
+    if args.tts_backend == "chatterbox":
+        tts_cmd = [
+            sys.executable, "tts_chatterbox_server.py",
+            "--serve", str(args.tts_port), "--device", "cuda",
+        ]
+    else:
+        tts_cmd = [sys.executable, "johnny_tts_server.py", "--serve", str(args.tts_port)]
+
+    logger.info("Starting Text-to-Speech (%s backend)...", args.tts_backend)
+    tts_proc, tts_thread = _start("Text-to-Speech", tts_cmd, TTS_DIR, log_file)
     procs.append(("Text-to-Speech", tts_proc, tts_thread))
     if _wait_for_port(args.tts_port, tts_proc, READY_TIMEOUT_S):
         logger.info("Text-to-Speech: ready (port %d)", args.tts_port)
@@ -210,7 +232,7 @@ def main():
     stt_proc, stt_thread = _start(
         "Speech-to-Text",
         [
-            os.path.join(STT_DIR, "venv", "bin", "python"), "johnny_stt_server.py",
+            sys.executable, "johnny_stt_server.py",
             "--webhook", webhook_url,
             "--whisper-port", str(args.whisper_port),
         ],
@@ -240,7 +262,7 @@ def main():
         llm_proc, llm_thread = _start(
             "LLM",
             [
-                os.path.join(LLM_DIR, "venv", "bin", "python"), "johnny_llm_server.py",
+                sys.executable, "johnny_llm_server.py",
                 "--port", str(args.llm_port),
                 "--llama-port", str(args.llama_port),
                 "--tts-url", f"http://127.0.0.1:{args.tts_port}/speak",
@@ -266,7 +288,12 @@ def main():
         if _shutting_down.is_set():
             return
         _shutting_down.set()
-        logger.info("Stopping Johnny the Construct...")
+
+        try:
+            logger.info("Stopping Johnny the Construct...")
+        except RuntimeError:
+            pass  # Avoid re-entrant buffer lock crashes on SIGTERM/SIGINT
+
         for name, p, _thread in procs:
             if p.poll() is None:
                 p.terminate()
@@ -274,29 +301,32 @@ def main():
             try:
                 p.wait(timeout=10)
             except subprocess.TimeoutExpired:
-                logger.warning("%s didn't stop in time, killing", name)
+                try:
+                    logger.warning("%s didn't stop in time, killing", name)
+                except RuntimeError:
+                    pass
                 p.kill()
                 p.wait()
-            # Drain any output the process wrote right before exiting (e.g.
-            # its own "Stopping..." line) before we log our own and exit.
             thread.join(timeout=2)
-        logger.info("Stopped.")
+
+        try:
+            logger.info("Stopped.")
+        except RuntimeError:
+            pass
         sys.exit(0)
 
     signal.signal(signal.SIGINT, shutdown)
     signal.signal(signal.SIGTERM, shutdown)
 
     def crash_monitor():
-        # Signals itself rather than calling shutdown() directly — this runs
-        # as a background thread once the chat viewer takes the main thread,
-        # and sys.exit() from a non-main thread only kills that thread, not
-        # the process. A real signal is always delivered to (and its handler
-        # run on) the main thread regardless of which thread sent it.
         while True:
             for name, p, _thread in procs:
                 ret = p.poll()
                 if ret is not None:
-                    logger.error("%s exited unexpectedly (code %d) — stopping everything.", name, ret)
+                    try:
+                        logger.error("%s exited unexpectedly (code %d) — stopping everything.", name, ret)
+                    except RuntimeError:
+                        pass
                     os.kill(os.getpid(), signal.SIGTERM)
                     return
             time.sleep(1)
@@ -309,21 +339,9 @@ def main():
         chat_path = None
 
     def _break_curses_loop(signum, frame):
-        # Deliberately NOT calling shutdown() here — that logs to the
-        # terminal, and curses still owns the screen at this point (we're
-        # inside the signal handler, interrupting the curses loop mid-call;
-        # curses.wrapper's cleanup hasn't run yet). Raising KeyboardInterrupt
-        # unwinds cleanly through curses.wrapper's try/finally (restoring the
-        # terminal) before control returns to us, where the real shutdown()
-        # runs against a normal, already-restored terminal.
         raise KeyboardInterrupt
 
     if chat_path:
-        # The chat viewer takes over this terminal's screen (curses), so
-        # background log echoing has to stop first — it keeps writing to
-        # johnny.log, just not to the terminal anymore. Crash detection
-        # keeps running underneath in a thread since curses owns the main
-        # thread until the user quits it.
         threading.Thread(target=crash_monitor, daemon=True).start()
         logger.info("Handing the terminal over to the chat viewer...")
         _echo_to_terminal.clear()
@@ -341,7 +359,7 @@ def main():
             signal.signal(signal.SIGTERM, prev_sigterm)
             _echo_to_terminal.set()
 
-        shutdown()  # viewer exited (pressed q, crashed, or a signal broke it) — stop everything, terminal is normal again by now
+        shutdown()
     else:
         if use_llm:
             logger.error("No chat log appeared — starting without the chat viewer")

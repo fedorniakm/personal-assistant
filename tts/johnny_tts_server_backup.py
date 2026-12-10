@@ -1,7 +1,7 @@
 # SERVER MODE:
 #
 # Start server:
-# /home/gabdalfy/ai/johnny_the_construct/tts/venv/bin/python johnny_tts_server.py --serve 8765
+# ../venv/bin/python johnny_tts_server.py --serve 8765
 #
 # CLI command to send it to the server:
 # cat > /tmp/speak_payload.json <<'EOF'
@@ -29,7 +29,7 @@
 
 # For direct CLI command (no server):
 #
-# /home/gabdalfy/ai/johnny_the_construct/tts/venv/bin/python johnny_tts_server.py \
+# ../venv/bin/python johnny_tts_server.py \
 #   "Wake the fuck up, Samurai. We have a city to burn." \
 #   "I saw corps strip farmers of water… and eventually of land." \
 #   "Saw them transform Night City into a machine fueled by people’s crushed spirits, broken dreams, and emptied pockets." \

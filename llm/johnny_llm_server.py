@@ -8,10 +8,13 @@
 # same pattern as johnny_stt_server.py managing whisper-server.
 #
 # Usage:
-#   /home/gabdalfy/ai/johnny_the_construct/llm/venv/bin/python johnny_llm_server.py
+#   ../venv/bin/python johnny_llm_server.py
 #
 # Exposes POST / (or /transcript) — the target for johnny_stt_server.py's
 # --webhook. Body: {"text": ..., "language": ...}
+# Also accepts an optional "source" field (e.g. {"text": ..., "source": "claude"})
+# — see context.md's "Alt Cunningham" section for how the persona reframes
+# messages tagged this way.
 
 import time
 _startup_start = time.monotonic()
@@ -39,6 +42,7 @@ logger = logging.getLogger("johnny_llm")
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 MODEL_PATH = os.path.join(BASE_DIR, "models", "NousResearch_Hermes-4-14B-Q6_K_L.gguf")
 CONTEXT_FILE = os.path.join(BASE_DIR, "context.md")
+PERSONAS_DIR = os.path.join(BASE_DIR, "personas")
 CHATS_DIR = os.path.join(BASE_DIR, "chats")
 
 NO_RESPONSE_SENTINEL = "[NO RESPONSE]"
@@ -324,15 +328,20 @@ class ConversationHistory:
 
 
 _ACTION_TAG_RE = re.compile(r'\*[^*]*\*')
+_CLAUDE_TAG_RE = re.compile(r'\[CLAUDE\]:?\s*', re.IGNORECASE)
 
 
 def _strip_action_tags(text: str) -> str:
     """Removes *action description* tags — a common habit of RP-tuned models
     like Hermes. Without this, Piper's phonemizer reads a literal "*" aloud
     as the word "asterisk", and the action text itself isn't meant to be
-    spoken as dialogue anyway."""
+    spoken as dialogue anyway. Also strips a literal "[CLAUDE]" tag if the
+    model echoes it back — it's meant as an input-only marker (see the
+    active persona file) telling the model who a message is from, not
+    something to repeat in its own spoken reply."""
     text = _ACTION_TAG_RE.sub("", text)
     text = text.replace("*", "")  # catch any stray unpaired asterisk too
+    text = _CLAUDE_TAG_RE.sub("", text)
     return re.sub(r"\s+", " ", text).strip()
 
 
@@ -435,10 +444,15 @@ def _stream_response(llama: LlamaServerProcess, tts_url: str, messages: list, st
 
 
 def process_message(llama: LlamaServerProcess, tts_url: str, history: ConversationHistory,
-                     system_prompt: str, text: str, chat_log: ChatLog) -> None:
-    chat_log.write(USER_NAME, text)
+                     system_prompt: str, text: str, chat_log: ChatLog, source: str = None) -> None:
+    if source == "claude":
+        chat_log.write("Alt", text)
+        llm_text = f"[CLAUDE]: {text}"
+    else:
+        chat_log.write(USER_NAME, text)
+        llm_text = text
 
-    messages = history.build_messages(system_prompt, text)
+    messages = history.build_messages(system_prompt, llm_text)
     start = time.monotonic()
 
     full_text, search_query, first_sentence_ms = _stream_response(llama, tts_url, messages, start)
@@ -467,7 +481,7 @@ def process_message(llama: LlamaServerProcess, tts_url: str, history: Conversati
         elapsed_ms, first_sentence_ms or elapsed_ms, full_text
     )
 
-    history.add("user", text)
+    history.add("user", llm_text)
     history.add("assistant", full_text)
     chat_log.write("Johny", full_text)
 
@@ -493,6 +507,7 @@ class _WebhookHandler(BaseHTTPRequestHandler):
         try:
             payload = json.loads(self.rfile.read(length))
             text = (payload.get("text") or "").strip()
+            source = payload.get("source")
             if not text:
                 raise ValueError
         except (json.JSONDecodeError, ValueError):
@@ -505,7 +520,7 @@ class _WebhookHandler(BaseHTTPRequestHandler):
         def run():
             with self.process_lock:
                 try:
-                    process_message(self.llama, self.tts_url, self.history, self.system_prompt, text, self.chat_log)
+                    process_message(self.llama, self.tts_url, self.history, self.system_prompt, text, self.chat_log, source=source)
                 except Exception:
                     logger.exception('Failed to process message: "%s"', text)
 
@@ -541,12 +556,21 @@ def main():
     parser.add_argument("--tts-url", default="http://127.0.0.1:8765/speak", help="TTS server's /speak endpoint")
     parser.add_argument("--ctx-size", type=int, default=8192, help="Context window size for llama-server")
     parser.add_argument("--history-turns", type=int, default=20, help="Max conversation turns (user+assistant pairs) kept")
+    parser.add_argument(
+        "--persona", default="johnny_silverhand",
+        help="Which persona file (from llm/personas/, without .md) to load — swap character without touching context.md"
+    )
     args = parser.parse_args()
 
     logger.info("Stage 0 (Startup): %.0fms", (time.monotonic() - _startup_start) * 1000)
 
     with open(CONTEXT_FILE, "r", encoding="utf-8") as f:
         system_prompt = f.read()
+
+    persona_path = os.path.join(PERSONAS_DIR, f"{args.persona}.md")
+    with open(persona_path, "r", encoding="utf-8") as f:
+        system_prompt += "\n\n" + f.read()
+    logger.info("Persona: %s", args.persona)
 
     logger.info("Starting llama-server on port %d with model %s", args.llama_port, MODEL_PATH)
     llama = LlamaServerProcess(MODEL_PATH, args.llama_port, ctx_size=args.ctx_size)

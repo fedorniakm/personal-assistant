@@ -27,3 +27,6 @@ llm/chats/
 # Editor swap/backup files
 *.kate-swp
 *~
+
+# IDE project files (PyCharm/IntelliJ)
+.idea/

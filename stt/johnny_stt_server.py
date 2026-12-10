@@ -1,7 +1,7 @@
 # SETUP:
 #
 # Start server (webhook URL is where each finished transcript gets POSTed):
-# /home/gabdalfy/ai/johnny_the_construct/stt/venv/bin/python johnny_stt_server.py --webhook http://127.0.0.1:9000/transcript
+# ../venv/bin/python johnny_stt_server.py --webhook http://127.0.0.1:8769/transcript
 #
 # It spawns and manages its own whisper-server subprocess (model loaded once,
 # stays warm) on 127.0.0.1:8766 by default — no separate process to start.
@@ -282,7 +282,7 @@ def main():
     signal.signal(signal.SIGTERM, _raise_keyboard_interrupt)
 
     parser = argparse.ArgumentParser(description="Johnny STT server — listens to the default mic, POSTs transcripts to a webhook.")
-    parser.add_argument("--webhook", required=True, help="URL to POST each transcript to, e.g. http://127.0.0.1:9000/transcript")
+    parser.add_argument("--webhook", required=True, help="URL to POST each transcript to, e.g. http://127.0.0.1:8769/transcript")
     parser.add_argument("--whisper-port", type=int, default=8766, help="Port for the internal whisper-server process")
     parser.add_argument("--language", default="auto", help="Language for whisper-server (default: auto-detect)")
     args = parser.parse_args()

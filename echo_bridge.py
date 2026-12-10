@@ -6,7 +6,7 @@
 # standalone unless you're testing the STT/TTS loop in isolation.
 #
 # Usage:
-#   python3 echo_bridge.py [--port 9000] [--tts-port 8765]
+#   python3 echo_bridge.py [--port 8769] [--tts-port 8765]
 
 import argparse
 import json
@@ -67,7 +67,7 @@ def main():
     signal.signal(signal.SIGTERM, _raise_keyboard_interrupt)
 
     parser = argparse.ArgumentParser(description="Forwards STT transcripts to TTS so you can hear yourself echoed back.")
-    parser.add_argument("--port", type=int, default=9000, help="Port for this bridge to listen on")
+    parser.add_argument("--port", type=int, default=8769, help="Port for this bridge to listen on")
     parser.add_argument("--tts-port", type=int, default=8765, help="Port the TTS server is listening on")
     args = parser.parse_args()
 
