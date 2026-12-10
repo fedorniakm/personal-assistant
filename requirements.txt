@@ -5,6 +5,7 @@
 # and the model files that .gitignore leaves out (llm/models, stt/models, tts/*.onnx, tts/JohnnyReeverhands).
 # Keep tts-with-rvc-onnx, never tts-with-rvc: both install into the same tts_with_rvc folder, and only the ONNX one has the module the TTS code imports.
 # setuptools<81 is needed because librosa 0.9.1 still imports pkg_resources.
+# Kokoro (the default base voice) has its own venv and pins: tts/kokoro/requirements.txt (it needs numpy 2).
 
 aiohappyeyeballs==2.7.1
 aiohttp==3.14.3

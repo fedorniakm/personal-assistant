@@ -60,6 +60,9 @@ import os
 os.environ.setdefault("HSA_OVERRIDE_GFX_VERSION", "11.0.0")
 
 import subprocess
+import socket
+import urllib.error
+import urllib.request
 import warnings
 import logging
 import queue
@@ -210,13 +213,98 @@ def cached_load_index(self, index_path):
 onnx_inf.OnnxRVC.load_index = cached_load_index
 
 
+KOKORO_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kokoro")
+
+
+class KokoroProcess:
+    """Spawns and owns the Kokoro base-voice service (tts/kokoro/kokoro_server.py),
+    which runs in its own venv because Kokoro needs numpy 2 and RVC needs numpy 1.26.
+    Same pattern as johnny_stt_server.py's whisper-server child."""
+
+    def __init__(self, port: int, voice: str, speed: float):
+        self.base_url = f"http://127.0.0.1:{port}"
+        self.voice, self.speed = voice, speed
+        python = os.path.join(KOKORO_DIR, "venv", "bin", "python")
+        if not os.path.exists(python):
+            raise RuntimeError(
+                f"Kokoro venv missing ({python}). Set it up as described at the top of "
+                "tts/kokoro/kokoro_server.py, or start with --base-voice piper."
+            )
+        # A leftover instance would answer our health check while ours fails to bind.
+        with socket.socket() as s:
+            if s.connect_ex(("127.0.0.1", port)) == 0:
+                raise RuntimeError(f"port {port} is already in use (a leftover kokoro_server.py?)")
+        self._proc = subprocess.Popen(
+            [python, os.path.join(KOKORO_DIR, "kokoro_server.py"), "--port", str(port)],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        self._wait_until_ready()
+
+    def _wait_until_ready(self, timeout_s: float = 60.0) -> None:
+        deadline = time.monotonic() + timeout_s
+        try:
+            while time.monotonic() < deadline:
+                if self._proc.poll() is not None:
+                    raise RuntimeError(f"kokoro_server.py exited early (code {self._proc.returncode})")
+                try:
+                    urllib.request.urlopen(f"{self.base_url}/health", timeout=1).close()
+                    return
+                except (urllib.error.URLError, OSError):
+                    time.sleep(0.2)
+            raise RuntimeError("kokoro_server.py did not become ready in time")
+        except BaseException:  # timeout, early exit or Ctrl+C while waiting: don't orphan the child
+            self.stop()
+            raise
+
+    def synthesize(self, text: str) -> bytes:
+        req = urllib.request.Request(
+            self.base_url, data=json.dumps({"text": text, "voice": self.voice, "speed": self.speed}).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            return resp.read()
+
+    def stop(self) -> None:
+        if self._proc.poll() is None:
+            self._proc.terminate()
+            try:
+                self._proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self._proc.kill()
+
+
 class JohnnyTTS:
     SENTENCE_GAP_SECONDS = 0.4
     PIPER_SENTENCE_SILENCE_SECONDS = 0.4  # inserted between sentences within one call's text
+    # "Engram" colour: Johnny is a voice in your head, so a slightly narrowed band,
+    # a light chorus shimmer and a short small-room echo. Set to "" to turn it off.
+    # Gains are set so the average loudness matches the plain chain (measured with volumedetect).
+    ENGRAM_FILTERS = (
+        "lowpass=f=8500,"
+        "chorus=0.9:1.0:35:0.2:0.35:1.5,"
+        "aecho=0.9:1.0:45|80:0.07|0.03,"  # echo kept faint (0.18|0.09 was too much)
+        "volume=1dB,"
+    )
 
-    def __init__(self, base_dir="/home/gabdalfy/ai/johnny_the_construct/tts", default_pitch=-2):
+    # Base voice = the neutral voice RVC turns into Johnny. Kokoro's delivery is far
+    # less flat than Piper's. bm_george: deep and steady, closest to Keanu's Johnny
+    # (am_fenrir is livelier but swings high).
+    KOKORO_VOICE = "bm_george"
+    KOKORO_SPEED = 1.0
+    KOKORO_PORT = 8770
+    # RVC pitch shift in semitones, per base voice: each base voice sits at a different
+    # natural pitch, and these land both in the same register (~118 Hz median).
+    RVC_PITCH = {"piper": 2, "kokoro": -4}
+
+    def __init__(self, base_dir="/home/gabdalfy/ai/johnny_the_construct/tts", default_pitch=-2,
+                 base_voice="kokoro"):
+        if base_voice not in self.RVC_PITCH:
+            raise ValueError(f"unknown base voice {base_voice!r}, expected one of {list(self.RVC_PITCH)}")
         self.base_dir = base_dir
         self.default_pitch = default_pitch
+        self.base_voice = base_voice
+        self.rvc_pitch = self.RVC_PITCH[base_voice]
+        self._kokoro = None
 
         self.piper_model = os.path.join(base_dir, "en_US-joe-medium.onnx")
         if not os.path.exists(self.piper_model):
@@ -227,10 +315,10 @@ class JohnnyTTS:
 
         # Load Piper voice into memory ONCE (previously spawned a fresh CLI
         # process — and reloaded the ONNX model + espeak phonemizer — per sentence)
-        self.piper_voice = PiperVoice.load(self.piper_model)
+        self.piper_voice = PiperVoice.load(self.piper_model) if base_voice == "piper" else None
         self.piper_syn_config = SynthesisConfig(
-            length_scale=1.3,
-            noise_scale=0.66,
+            length_scale=1.2,  # 1.3 felt sluggish, 1.1 too fast
+            noise_scale=0.75,  # was 0.66 — a bit more pitch/energy variation, less monotone
             noise_w_scale=0.85,  # was 0.7 — below Piper's own ~0.8 default, which
                                   # meant more metronomic/even phoneme timing than
                                   # normal speech; raised for more natural rhythm
@@ -273,10 +361,26 @@ class JohnnyTTS:
         self._player_proc = None
         self._player_lock = threading.Lock()
 
+        # Started last, so a failure loading anything above can't leave it orphaned.
+        if base_voice == "kokoro":
+            self._kokoro = KokoroProcess(self.KOKORO_PORT, self.KOKORO_VOICE, self.KOKORO_SPEED)
+
+    def stop_base_voice(self) -> None:
+        if self._kokoro is not None:
+            self._kokoro.stop()
+
+    def _generate_base(self, text: str):
+        """Stage 1 with whichever base voice is configured. Returns (wav_bytes, stage1_ms)."""
+        if self._kokoro is None:
+            return self._generate_piper(text)
+        stage_start = time.monotonic()
+        wav_bytes = self._kokoro.synthesize(text)
+        return wav_bytes, (time.monotonic() - stage_start) * 1000
+
     def _piper_worker(self):
         while True:
             seq, text, pitch = self._piper_queue.get()
-            piper_wav_bytes, stage1_ms = self._generate_piper(text)
+            piper_wav_bytes, stage1_ms = self._generate_base(text)
             self._rvc_queue.put((seq, text, piper_wav_bytes, stage1_ms, pitch))
             self._piper_queue.task_done()
 
@@ -404,7 +508,7 @@ class JohnnyTTS:
         self.tts.voiceover_file(
             input_path=temp_48k,
             output_filename=temp_raw_rvc,
-            pitch=2,    # confirmed as the right overall register
+            pitch=self.rvc_pitch,  # per base voice, see RVC_PITCH (Piper's +2 was the confirmed register)
             index_rate=0.8,      # reverted from 0.5 — back to the confirmed-good value
             protect=0.4,         # was 0.8 — that heavily shielded consonants from
                                   # conversion while vowels converted fully, creating
@@ -424,6 +528,7 @@ class JohnnyTTS:
                 "highpass=f=75,"
                 "equalizer=f=180:width_type=h:w=100:g=2.5,"
                 "equalizer=f=3200:width_type=h:w=1000:g=1.2,"
+                f"{self.ENGRAM_FILTERS}"  # before compand/limiter so echo peaks are still caught
                 # was -20/-10 — that boosted quiet parts by a full 10dB, flattening
                 # natural loudness variation into a more uniform/monotone level
                 "compand=attacks=0.01:decays=0.1:points=-60/-60|-20/-15|0/-3,"
@@ -446,7 +551,7 @@ class JohnnyTTS:
 
     def _process(self, text: str, pitch: int = None, label: str = None) -> bytes:
         """Single-sentence path: runs Piper then conversion back-to-back (no overlap)."""
-        piper_wav_bytes, stage1_ms = self._generate_piper(text)
+        piper_wav_bytes, stage1_ms = self._generate_base(text)
         audio_bytes, stage2_ms, stage3_ms, stage4_ms = self._convert(piper_wav_bytes, text, pitch, label)
         self._log_timing(text, label, stage1_ms, stage2_ms, stage3_ms, stage4_ms)
         return audio_bytes
@@ -465,7 +570,7 @@ class JohnnyTTS:
         cleanly from its very first sample instead of eating that cost
         itself."""
         stage_start = time.monotonic()
-        piper_wav_bytes, _ = self._generate_piper("Warmup.")
+        piper_wav_bytes, _ = self._generate_base("Warmup.")
         audio_bytes, *_ = self._convert(piper_wav_bytes, "Warmup.")
 
         with wave.open(io.BytesIO(audio_bytes), "rb") as wf:
@@ -581,47 +686,58 @@ def _raise_keyboard_interrupt(signum, frame):
     raise KeyboardInterrupt
 
 
-def serve(port: int = 8765) -> None:
+def serve(port: int = 8765, base_voice: str = "kokoro") -> None:
     # Both routed through the same guarded handler — Python's own default
     # SIGINT handling would otherwise raise an unguarded second
     # KeyboardInterrupt if Ctrl+C fires again during interpreter shutdown.
     signal.signal(signal.SIGINT, _raise_keyboard_interrupt)
     signal.signal(signal.SIGTERM, _raise_keyboard_interrupt)
 
-    tts = JohnnyTTS()
-    logger.info("Startup time: %.0fms", (time.monotonic() - _startup_start) * 1000)
-
-    tts.warmup()
-
-    _SpeakRequestHandler.tts = tts
-    server = ThreadingHTTPServer(("127.0.0.1", port), _SpeakRequestHandler)
-    logger.info("Ready. Listening on http://127.0.0.1:%d/speak", port)
+    tts = JohnnyTTS(base_voice=base_voice)
     try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        pass
-    logger.info("Stopping Text-to-Speech...")
-    server.server_close()
-    tts.stop_player()
+        logger.info("Startup time: %.0fms (base voice: %s)", (time.monotonic() - _startup_start) * 1000, base_voice)
+
+        tts.warmup()
+
+        _SpeakRequestHandler.tts = tts
+        server = ThreadingHTTPServer(("127.0.0.1", port), _SpeakRequestHandler)
+        logger.info("Ready. Listening on http://127.0.0.1:%d/speak", port)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        logger.info("Stopping Text-to-Speech...")
+        server.server_close()
+        tts.stop_player()
+    finally:
+        tts.stop_base_voice()  # never leave the Kokoro child running
 
 
 if __name__ == "__main__":
-    if len(sys.argv) >= 2 and sys.argv[1] == "--serve":
-        port = int(sys.argv[2]) if len(sys.argv) >= 3 else 8765
-        serve(port)
+    import argparse
+    parser = argparse.ArgumentParser(
+        description="Johnny's text-to-speech: base voice (Kokoro or Piper) -> RVC -> EQ.",
+        epilog='One-shot: johnny_tts_server.py "Sentence one" "Sentence two"   Server: johnny_tts_server.py --serve 8765',
+    )
+    parser.add_argument("--serve", type=int, nargs="?", const=8765, metavar="PORT", help="run as HTTP server (default port 8765)")
+    parser.add_argument("--base-voice", choices=sorted(JohnnyTTS.RVC_PITCH), default="kokoro",
+                        help="neutral voice that RVC converts into Johnny (default: kokoro)")
+    parser.add_argument("texts", nargs="*", help="sentences to speak once, without a server")
+    args = parser.parse_args()
+
+    if args.serve is not None:
+        serve(args.serve, args.base_voice)
     else:
-        texts = sys.argv[1:]
-        if not texts:
-            print(
-                "Usage:\n"
-                "  python johnny_tts_server.py \"Sentence one\" \"Sentence two\" ...\n"
-                "  python johnny_tts_server.py --serve [port]"
-            )
+        if not args.texts:
+            parser.print_help()
             sys.exit(1)
 
         logger.info("Stage 0 (Startup): %.0fms", (time.monotonic() - _startup_start) * 1000)
 
-        tts = JohnnyTTS()
-        tts.speak_all(texts)
-        tts.wait_idle()
-        tts.close_player()
+        tts = JohnnyTTS(base_voice=args.base_voice)
+        try:
+            tts.speak_all(args.texts)
+            tts.wait_idle()
+            tts.close_player()
+        finally:
+            tts.stop_base_voice()

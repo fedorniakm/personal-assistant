@@ -30,3 +30,6 @@ llm/chats/
 
 # IDE project files (PyCharm/IntelliJ)
 .idea/
+
+# Kokoro base-voice model files (~354 MB), fetched separately — see tts/kokoro/kokoro_server.py
+tts/kokoro/models/

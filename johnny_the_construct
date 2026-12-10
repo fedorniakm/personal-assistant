@@ -6,6 +6,7 @@
 # Usage:
 #    ./johnny_the_construct                                # full stack: TTS -> STT -> LLM
 #    ./johnny_the_construct --use-bridge                  # TTS -> STT -> echo bridge (skips loading the LLM, quick testing)
+#    ./johnny_the_construct --base-voice piper            # old flat Piper base voice instead of Kokoro
 #    ./johnny_the_construct --stt-webhook http://host:port/     # point STT at your own webhook instead
 
 import argparse
@@ -175,6 +176,11 @@ def main():
         help="piper: existing Piper+RVC pipeline (CPU, fast). "
              "chatterbox: Chatterbox TTS 2 native voice cloning on GPU (ROCm), no RVC stage."
     )
+    parser.add_argument(
+        "--base-voice", choices=["kokoro", "piper"], default="kokoro",
+        help="piper backend only: the neutral voice RVC turns into Johnny. "
+             "kokoro: livelier delivery (own venv in tts/kokoro). piper: the original flat voice."
+    )
     parser.add_argument("--whisper-port", type=int, default=8766)
     parser.add_argument("--bridge-port", type=int, default=8769, help="Port for the built-in echo bridge")
     parser.add_argument("--llm-port", type=int, default=8768, help="Port for Johnny's LLM brain")
@@ -218,9 +224,11 @@ def main():
             "--serve", str(args.tts_port), "--device", "cuda",
         ]
     else:
-        tts_cmd = [sys.executable, "johnny_tts_server.py", "--serve", str(args.tts_port)]
+        tts_cmd = [sys.executable, "johnny_tts_server.py", "--serve", str(args.tts_port),
+                   "--base-voice", args.base_voice]
 
-    logger.info("Starting Text-to-Speech (%s backend)...", args.tts_backend)
+    logger.info("Starting Text-to-Speech (%s backend%s)...", args.tts_backend,
+                f", {args.base_voice} base voice" if args.tts_backend == "piper" else "")
     tts_proc, tts_thread = _start("Text-to-Speech", tts_cmd, TTS_DIR, log_file)
     procs.append(("Text-to-Speech", tts_proc, tts_thread))
     if _wait_for_port(args.tts_port, tts_proc, READY_TIMEOUT_S):
