@@ -349,7 +349,7 @@ def main():
         prev_sigint = signal.signal(signal.SIGINT, _break_curses_loop)
         prev_sigterm = signal.signal(signal.SIGTERM, _break_curses_loop)
         try:
-            johnny_chat_viewer.run(chat_path)
+            johnny_chat_viewer.run(chat_path, default_llm_url)
         except KeyboardInterrupt:
             pass
         except Exception:
